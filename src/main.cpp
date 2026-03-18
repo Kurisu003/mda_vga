@@ -40,7 +40,7 @@ static inline uint32_t IRAM_ATTR ccount()
 #define ASPECT_NUM 350
 #define ASPECT_DEN 640
 
-#define MAX_TOGGLES 32
+#define MAX_TOGGLES 64
 
 struct DRAM_ATTR LineSegs
 {
@@ -54,7 +54,7 @@ static uint32_t DRAM_ATTR vsync_bit;
 static uint32_t DRAM_ATTR video_bit;
 static uint32_t DRAM_ATTR hsync_bit;
 
-// ── 8×8 bitmap font (printable ASCII 0x20–0x7E) ──────────────────────────────
+// ── 8×8 bitmap font ───────────────────────────────────────────────────────────
 static const uint8_t PROGMEM font8x8[][8] = {
     {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, // 0x20 ' '
     {0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00}, // 0x21 '!'
@@ -245,17 +245,19 @@ void drawRect(int x, int y, int w, int h)
     addSpan(row, x, x + w - 1);
 }
 
-void drawRectOutline(int x, int y, int w, int h, int thickness = 2)
+void drawRectOutline(int x, int y, int w, int h, int hThickness = 2, int vThickness = 6)
 {
-  for (int t = 0; t < thickness; t++)
+  // Top and bottom bars
+  for (int t = 0; t < hThickness; t++)
   {
     addSpan(y + t, x, x + w - 1);
     addSpan(y + h - 1 - t, x, x + w - 1);
   }
-  for (int row = y + thickness; row < y + h - thickness; row++)
+  // Left and right bars
+  for (int row = y + hThickness; row < y + h - hThickness; row++)
   {
-    addSpan(row, x, x + thickness - 1);
-    addSpan(row, x + w - thickness, x + w - 1);
+    addSpan(row, x, x + vThickness - 1);
+    addSpan(row, x + w - vThickness, x + w - 1);
   }
 }
 
@@ -271,7 +273,6 @@ void drawText(int x, int y, const char *str, int scale = 1)
       continue;
     }
     const uint8_t *glyph = font8x8[c - 0x20];
-
     for (int row = 0; row < 8; row++)
     {
       uint8_t bits = pgm_read_byte(&glyph[row]);
@@ -281,7 +282,6 @@ void drawText(int x, int y, const char *str, int scale = 1)
         int px = 0;
         while (px < 8)
         {
-          // LSB-first: scan left to right correctly
           while (px < 8 && !(bits & (0x01 << px)))
             px++;
           if (px >= 8)
@@ -300,6 +300,13 @@ void drawText(int x, int y, const char *str, int scale = 1)
   }
 }
 
+// ── Animation state ───────────────────────────────────────────────────────────
+static int DRAM_ATTR circleX = 0;
+static int DRAM_ATTR circleDir = 1; // 1 = right, -1 = left
+#define CIRCLE_Y 175
+#define CIRCLE_R 50
+#define CIRCLE_SPEED 2 // pixels per frame — increase to go faster
+
 // ── Video task ────────────────────────────────────────────────────────────────
 void IRAM_ATTR videoTask(void *)
 {
@@ -307,6 +314,30 @@ void IRAM_ATTR videoTask(void *)
 
   while (true)
   {
+
+    // ── Build frame ──────────────────────────────────────────────────────────
+    clearFrame();
+    drawText(50, 50, "Hello calc discord :)", 2);
+    drawRectOutline(10, 20, 500, 200, 2);
+    drawCircle(circleX, CIRCLE_Y, CIRCLE_R);
+    drawCircle(circleX, CIRCLE_Y+75, CIRCLE_R);
+    drawCircle(circleX + 150, CIRCLE_Y, CIRCLE_R);
+    drawCircle(circleX + 150, CIRCLE_Y+75, CIRCLE_R);
+
+    // Bounce off edges
+    circleX += circleDir * CIRCLE_SPEED;
+    if (circleX + CIRCLE_R >= SCREEN_W)
+    {
+      circleX = SCREEN_W - CIRCLE_R - 1;
+      circleDir = -1;
+    }
+    if (circleX - CIRCLE_R <= 0)
+    {
+      circleX = CIRCLE_R + 1;
+      circleDir = 1;
+    }
+
+    // ── Render frame ─────────────────────────────────────────────────────────
     for (int y = 0; y < SCREEN_H; y++)
     {
       uint32_t t = ccount();
@@ -387,15 +418,7 @@ void setup()
   *GPIO_SET = (1UL << PIN_VSYNC);
   *GPIO_CLEAR = (1UL << PIN_VIDEO);
 
-  // ── Draw your scene here ───────────────────────────────────────────────────
-  clearFrame();
-
-  drawCircle(320, 175, 80);
-  drawRectOutline(50, 50, 540, 250, 2);
-  drawText(100, 20, "HELLO WORLD", 2);
-  drawText(200, 310, "ESP32 VGA", 1);
-
-  // ──────────────────────────────────────────────────────────────────────────
+  circleX = CIRCLE_R + 1; // start just inside the left edge
 
   xTaskCreatePinnedToCore(videoTask, "video", 4096, NULL, 24, NULL, 1);
 }
