@@ -247,13 +247,11 @@ void drawRect(int x, int y, int w, int h)
 
 void drawRectOutline(int x, int y, int w, int h, int hThickness = 2, int vThickness = 6)
 {
-  // Top and bottom bars
   for (int t = 0; t < hThickness; t++)
   {
     addSpan(y + t, x, x + w - 1);
     addSpan(y + h - 1 - t, x, x + w - 1);
   }
-  // Left and right bars
   for (int row = y + hThickness; row < y + h - hThickness; row++)
   {
     addSpan(row, x, x + vThickness - 1);
@@ -300,44 +298,26 @@ void drawText(int x, int y, const char *str, int scale = 1)
   }
 }
 
-// ── Animation state ───────────────────────────────────────────────────────────
-static int DRAM_ATTR circleX = 0;
-static int DRAM_ATTR circleDir = 1; // 1 = right, -1 = left
-#define CIRCLE_Y 175
-#define CIRCLE_R 50
-#define CIRCLE_SPEED 2 // pixels per frame — increase to go faster
+// ── Scene ─────────────────────────────────────────────────────────────────────
+// Put all your draw calls here. Called once per frame during vsync.
+static void buildFrame()
+{
+  clearFrame();
+  drawText(50, 50, "Hello calc discord :)", 2);
+  drawRectOutline(10, 20, 500, 200, 2);
+}
 
 // ── Video task ────────────────────────────────────────────────────────────────
 void IRAM_ATTR videoTask(void *)
 {
   DISABLE_TASK_INTERRUPTS();
 
+  // Build first frame before video starts
+  buildFrame();
+
   while (true)
   {
-
-    // ── Build frame ──────────────────────────────────────────────────────────
-    clearFrame();
-    drawText(50, 50, "Hello calc discord :)", 2);
-    drawRectOutline(10, 20, 500, 200, 2);
-    drawCircle(circleX, CIRCLE_Y, CIRCLE_R);
-    drawCircle(circleX, CIRCLE_Y+75, CIRCLE_R);
-    drawCircle(circleX + 150, CIRCLE_Y, CIRCLE_R);
-    drawCircle(circleX + 150, CIRCLE_Y+75, CIRCLE_R);
-
-    // Bounce off edges
-    circleX += circleDir * CIRCLE_SPEED;
-    if (circleX + CIRCLE_R >= SCREEN_W)
-    {
-      circleX = SCREEN_W - CIRCLE_R - 1;
-      circleDir = -1;
-    }
-    if (circleX - CIRCLE_R <= 0)
-    {
-      circleX = CIRCLE_R + 1;
-      circleDir = 1;
-    }
-
-    // ── Render frame ─────────────────────────────────────────────────────────
+    // ── Active video lines 0-349 ──────────────────────────────────────────
     for (int y = 0; y < SCREEN_H; y++)
     {
       uint32_t t = ccount();
@@ -367,6 +347,10 @@ void IRAM_ATTR videoTask(void *)
         ;
     }
 
+    // ── Build next frame during vsync gap ─────────────────────────────────
+    buildFrame();
+
+    // ── VSync pulse lines 350-352 ─────────────────────────────────────────
     for (int y = 350; y < 353; y++)
     {
       uint32_t t = ccount();
@@ -381,6 +365,7 @@ void IRAM_ATTR videoTask(void *)
       FEED_WDT();
     }
 
+    // ── VSync back porch lines 353-369 ────────────────────────────────────
     for (int y = 353; y < 370; y++)
     {
       uint32_t t = ccount();
@@ -417,8 +402,6 @@ void setup()
   *GPIO_SET = (1UL << PIN_HSYNC);
   *GPIO_SET = (1UL << PIN_VSYNC);
   *GPIO_CLEAR = (1UL << PIN_VIDEO);
-
-  circleX = CIRCLE_R + 1; // start just inside the left edge
 
   xTaskCreatePinnedToCore(videoTask, "video", 4096, NULL, 24, NULL, 1);
 }
