@@ -206,6 +206,155 @@ void clearFrame()
     segs[y].count = 0;
 }
 
+void drawLine(int x0, int y0, int x1, int y1, int thickness = 1)
+{
+  int dx = abs(x1 - x0), dy = abs(y1 - y0);
+  int sx = x0 < x1 ? 1 : -1;
+  int sy = y0 < y1 ? 1 : -1;
+  int half = thickness / 2;
+
+  if (dy == 0)
+  {
+    // Perfectly horizontal — one span per thickness row
+    int xL = min(x0, x1);
+    int xR = max(x0, x1);
+    for (int t = -half; t < thickness - half; t++)
+      addSpan(y0 + t, xL, xR);
+    return;
+  }
+
+  if (dx == 0)
+  {
+    // Perfectly vertical — one span per row
+    int yT = min(y0, y1);
+    int yB = max(y0, y1);
+    for (int y = yT; y <= yB; y++)
+      addSpan(y, x0 - half, x0 + half);
+    return;
+  }
+
+  if (dx >= dy)
+  {
+    // Mostly horizontal — group pixels by Y, one span per Y level
+    int err = dx / 2;
+    int y = y0;
+    int spanX0 = x0;
+
+    for (int x = x0;; x += sx)
+    {
+      bool isLast = (x == x1);
+      int nextErr = err - dy;
+      bool willStep = (nextErr < 0);
+
+      if (willStep || isLast)
+      {
+        for (int t = -half; t < thickness - half; t++)
+          addSpan(y + t, min(spanX0, x), max(spanX0, x));
+        spanX0 = x + sx;
+        if (willStep)
+          y += sy;
+      }
+
+      err = willStep ? nextErr + dx : nextErr;
+      if (isLast)
+        break;
+    }
+  }
+  else
+  {
+    // Mostly vertical — one span per scanline
+    int err = dy / 2;
+    int x = x0;
+    int prevX = x0;
+    for (int y = y0; y != y1 + sy; y += sy)
+    {
+      int spanL = min(prevX, x) - half;
+      int spanR = max(prevX, x) + half;
+      addSpan(y, spanL, spanR);
+      prevX = x;
+      err -= dx;
+      if (err < 0)
+      {
+        x += sx;
+        err += dy;
+      }
+    }
+  }
+}
+
+void drawTriangle(int x0, int y0, int x1, int y1, int x2, int y2, int thickness = 1)
+{
+  drawLine(x0, y0, x1, y1, thickness);
+  drawLine(x1, y1, x2, y2, thickness);
+  drawLine(x2, y2, x0, y0, thickness);
+}
+
+void drawTriangleFilled(int x0, int y0, int x1, int y1, int x2, int y2)
+{
+  // Sort vertices by Y
+  if (y0 > y1)
+  {
+    int t;
+    t = x0;
+    x0 = x1;
+    x1 = t;
+    t = y0;
+    y0 = y1;
+    y1 = t;
+  }
+  if (y1 > y2)
+  {
+    int t;
+    t = x1;
+    x1 = x2;
+    x2 = t;
+    t = y1;
+    y1 = y2;
+    y2 = t;
+  }
+  if (y0 > y1)
+  {
+    int t;
+    t = x0;
+    x0 = x1;
+    x1 = t;
+    t = y0;
+    y0 = y1;
+    y1 = t;
+  }
+
+  // Clamp scanline range to screen
+  int yStart = max(y0, 0);
+  int yEnd = min(y2, SCREEN_H - 1);
+
+  for (int y = yStart; y <= yEnd; y++)
+  {
+    // Long edge x0->x2
+    int xL = (y2 != y0)
+                 ? x0 + (x2 - x0) * (y - y0) / (y2 - y0)
+                 : x0;
+
+    // Short edges: top half x0->x1, bottom half x1->x2
+    int xR;
+    if (y <= y1)
+      xR = (y1 != y0)
+               ? x0 + (x1 - x0) * (y - y0) / (y1 - y0)
+               : x0;
+    else
+      xR = (y2 != y1)
+               ? x1 + (x2 - x1) * (y - y1) / (y2 - y1)
+               : x1;
+
+    if (xL > xR)
+    {
+      int t = xL;
+      xL = xR;
+      xR = t;
+    }
+    addSpan(y, xL, xR);
+  }
+}
+
 void drawCircle(int cx, int cy, int radius, int thickness = 3)
 {
   int rOuter = radius + thickness;
@@ -305,6 +454,9 @@ static void buildFrame()
   clearFrame();
   drawText(50, 50, "Hello calc discord :)", 2);
   drawRectOutline(10, 20, 500, 200, 2);
+  drawCircle(80, 80, 20, 3);
+  drawLine(90, 150, 500, 220, 3);
+  drawTriangle(20, 30, 490, 30, 250, 150, 2);
 }
 
 // ── Video task ────────────────────────────────────────────────────────────────
