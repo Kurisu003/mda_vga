@@ -453,7 +453,7 @@ static void buildFrame()
 {
   clearFrame();
   drawText(50, 50, "Hello calc discord :)", 2);
-  drawRectOutline(10, 20, 500, 200, 2);
+  drawRectOutline(10, 20, 630, 300, 2);
   drawCircle(80, 80, 20, 3);
   drawLine(90, 150, 500, 220, 3);
   drawTriangle(20, 30, 490, 30, 250, 150, 2);
