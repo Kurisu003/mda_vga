@@ -35,10 +35,12 @@ static inline uint32_t IRAM_ATTR ccount()
 #define CYCLES_HSYNC    120
 #define CYCLES_ACTIVE   10500
 
-#define SCREEN_W      640
-#define SCREEN_H      350
-#define BYTES_PER_ROW (SCREEN_W / 8)
-#define FRAME_BYTES   (BYTES_PER_ROW * SCREEN_H)   // 28000
+// Logical resolution sent over serial.  Each logical pixel is displayed as a
+// 2×2 block on the physical 640×350 VGA output — half the data, ~4× the fps.
+#define SCREEN_W      320
+#define SCREEN_H      175
+#define BYTES_PER_ROW (SCREEN_W / 8)           // 40
+#define FRAME_BYTES   (BYTES_PER_ROW * SCREEN_H)  // 7000
 
 // Double framebuffer: receiveTask writes the idle buffer, then swaps display_idx.
 // videoTask snapshots display_idx once per frame so it never reads a half-written frame.
@@ -107,35 +109,41 @@ void IRAM_ATTR videoTask(void *)
     // Snapshot once so every line in this frame reads the same buffer
     int buf = display_idx;
 
-    // ── Active lines ──────────────────────────────────────────────────────
+    // ── Active lines (SCREEN_H logical rows × 2 VGA scan lines each = 350) ──
     for (int y = 0; y < SCREEN_H; y++)
     {
-      uint32_t t = ccount();
       const uint8_t *row = framebuf[buf][y];
 
-      *GPIO_CLEAR = video_bit;
-      *GPIO_SET   = vsync_bit;
-      *GPIO_CLEAR = hsync_bit;
-      while ((ccount() - t) < CYCLES_HSYNC) {}
-      *GPIO_SET = hsync_bit;
-
-      uint32_t px_offset = CYCLES_HSYNC;
-      for (int b = 0; b < BYTES_PER_ROW; b++)
+      for (int rep = 0; rep < 2; rep++)
       {
-        uint8_t byte = row[b];
-        uint8_t mask = 0x80;
-        for (int i = 0; i < 8; i++)
-        {
-          while ((ccount() - t) < px_offset) {}
-          if (byte & mask) *GPIO_SET   = video_bit;
-          else             *GPIO_CLEAR = video_bit;
-          mask >>= 1;
-          px_offset += px_step;
-        }
-      }
-      *GPIO_CLEAR = video_bit;
+        uint32_t t = ccount();
 
-      while ((ccount() - t) < CYCLES_PER_LINE) {}
+        *GPIO_CLEAR = video_bit;
+        *GPIO_SET   = vsync_bit;
+        *GPIO_CLEAR = hsync_bit;
+        while ((ccount() - t) < CYCLES_HSYNC) {}
+        *GPIO_SET = hsync_bit;
+
+        // px_step = CYCLES_ACTIVE / SCREEN_W = 10500/320 = 32 cycles per logical
+        // pixel, which is exactly 2 physical pixels wide at the original rate.
+        uint32_t px_offset = CYCLES_HSYNC;
+        for (int b = 0; b < BYTES_PER_ROW; b++)
+        {
+          uint8_t byte = row[b];
+          uint8_t mask = 0x80;
+          for (int i = 0; i < 8; i++)
+          {
+            while ((ccount() - t) < px_offset) {}
+            if (byte & mask) *GPIO_SET   = video_bit;
+            else             *GPIO_CLEAR = video_bit;
+            mask >>= 1;
+            px_offset += px_step;
+          }
+        }
+        *GPIO_CLEAR = video_bit;
+
+        while ((ccount() - t) < CYCLES_PER_LINE) {}
+      }
     }
 
     // ── VSync pulse (3 lines) ─────────────────────────────────────────────

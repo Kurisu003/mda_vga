@@ -41,8 +41,8 @@ except ImportError:
 
 import numpy as np
 
-SCREEN_W      = 640
-SCREEN_H      = 350
+SCREEN_W      = 320   # logical pixels (displayed 2× wide on 640-px VGA output)
+SCREEN_H      = 175   # logical lines  (displayed 2× tall on 350-line VGA output)
 BYTES_PER_ROW = SCREEN_W // 8
 FRAME_BYTES   = BYTES_PER_ROW * SCREEN_H   # 28000
 SYNC          = bytes([0xAB, 0xCD, 0xEF, 0x01])
@@ -94,12 +94,12 @@ def get_source_fps(path) -> float:
 
 
 def ffmpeg_frame_iter(path, source_fps):
-    """Yield grayscale frames, skipping ahead based on wall clock.
+    """Yield grayscale frames at a rate matching the serial bandwidth.
 
-    After each frame is transmitted, we check how far through the video the
-    wall clock says we should be and jump to that source frame.  This means
-    the playback duration always matches the source duration regardless of
-    how long encoding + serial transfer actually took.
+    Uses a fixed step derived from baud rate so every pair of displayed frames
+    covers the same amount of source video — no alternating 7/8/7/8 skip that
+    makes some transitions look bigger than others.  Wall-clock catchup only
+    fires if encoding genuinely falls behind.
     """
     if not shutil.which("ffmpeg"):
         sys.exit("ffmpeg not found — install it or convert your file to h264 first.")
@@ -116,9 +116,12 @@ def ffmpeg_frame_iter(path, source_fps):
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     raw_bytes = SCREEN_W * SCREEN_H
 
-    t_start            = None   # set on first yield so t=0 aligns with first frame sent
-    source_idx         = 0
-    next_yield_idx     = 0      # skip source frames until we reach this index
+    achievable_fps = BAUD / 10 / (FRAME_BYTES + len(SYNC))
+    step           = max(1, round(source_fps / achievable_fps))
+
+    t_start        = None
+    source_idx     = 0
+    next_yield_idx = 0
 
     try:
         while True:
@@ -134,10 +137,8 @@ def ffmpeg_frame_iter(path, source_fps):
 
                 yield frame
 
-                # After the frame has been encoded + sent, decide which source
-                # frame should be next to keep wall-clock sync.
                 elapsed        = time.perf_counter() - t_start
-                next_yield_idx = max(source_idx + 1, int(elapsed * source_fps))
+                next_yield_idx = max(source_idx + step, int(elapsed * source_fps))
 
             source_idx += 1
     finally:
@@ -172,9 +173,16 @@ def webcam_frame_iter(index):
 # ── Send loop ─────────────────────────────────────────────────────────────────
 
 def send_frames(src, ser, frame_idx, t_start):
+    ema = None  # exponential moving average of gray frames
     for gray in src:
+        # Temporal blend: 75% current frame + 25% running average of previous frames.
+        # Consecutive frames become more similar before dithering, so the Bayer
+        # pattern evolves gradually rather than jumping — reduces visual jitter.
+        gf  = gray.astype(np.float32)
+        ema = gf if ema is None else 0.75 * gf + 0.25 * ema
+
         t0 = time.perf_counter()
-        ser.write(SYNC + dither_gray(gray))
+        ser.write(SYNC + dither_gray(ema.astype(np.uint8)))
         ser.flush()
 
         frame_idx += 1
