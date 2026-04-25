@@ -194,6 +194,25 @@ def send_frames(src, ser, frame_idx, t_start):
     return frame_idx
 
 
+# ── Audio ─────────────────────────────────────────────────────────────────────
+
+def start_audio(path):
+    """Play audio from *path* in the background via ffplay.
+
+    Returns the subprocess, or None if ffplay is not installed.
+    The video uses wall-clock frame selection so it advances at real-time speed;
+    starting audio here keeps them in sync for the duration of the file.
+    """
+    if not shutil.which("ffplay"):
+        print("ffplay not found — no audio (install ffmpeg suite to enable)")
+        return None
+    return subprocess.Popen(
+        ["ffplay", "-nodisp", "-loop", "0", path],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
@@ -222,6 +241,8 @@ def main():
     print(f"Port   : {port}  {BAUD} baud")
     print("Press Ctrl-C to stop.\n")
 
+    audio_proc = start_audio(source) if not is_webcam else None
+
     frame_idx = 0
     t_start   = time.perf_counter()
 
@@ -236,6 +257,9 @@ def main():
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
+        if audio_proc and audio_proc.poll() is None:
+            audio_proc.kill()
+            audio_proc.wait()
         ser.close()
 
 
