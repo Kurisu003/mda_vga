@@ -4,7 +4,7 @@
 #include "soc/timer_group_struct.h"
 #include "soc/timer_group_reg.h"
 
-volatile uint32_t *const GPIO_SET = (volatile uint32_t *)0x3FF44008;
+volatile uint32_t *const GPIO_SET   = (volatile uint32_t *)0x3FF44008;
 volatile uint32_t *const GPIO_CLEAR = (volatile uint32_t *)0x3FF4400C;
 
 #define PIN_HSYNC 23
@@ -32,503 +32,135 @@ static inline uint32_t IRAM_ATTR ccount()
   } while (0)
 
 #define CYCLES_PER_LINE 13021
-#define CYCLES_HSYNC 120
-#define CYCLES_ACTIVE 10500
+#define CYCLES_HSYNC    120
+#define CYCLES_ACTIVE   10500
 
-#define SCREEN_W 640
-#define SCREEN_H 350
-#define ASPECT_NUM 350
-#define ASPECT_DEN 640
+#define SCREEN_W      640
+#define SCREEN_H      350
+#define BYTES_PER_ROW (SCREEN_W / 8)
+#define FRAME_BYTES   (BYTES_PER_ROW * SCREEN_H)   // 28000
 
-#define MAX_TOGGLES 64
-
-struct DRAM_ATTR LineSegs
-{
-  uint32_t toggle[MAX_TOGGLES];
-  int count;
-};
-
-static LineSegs DRAM_ATTR segs[SCREEN_H];
+// Double framebuffer: receiveTask writes the idle buffer, then swaps display_idx.
+// videoTask snapshots display_idx once per frame so it never reads a half-written frame.
+static uint8_t DRAM_ATTR framebuf[2][SCREEN_H][BYTES_PER_ROW];
+static volatile int DRAM_ATTR display_idx = 0;
 
 static uint32_t DRAM_ATTR vsync_bit;
 static uint32_t DRAM_ATTR video_bit;
 static uint32_t DRAM_ATTR hsync_bit;
 
-// ── 8×8 bitmap font ───────────────────────────────────────────────────────────
-static const uint8_t PROGMEM font8x8[][8] = {
-    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, // 0x20 ' '
-    {0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00}, // 0x21 '!'
-    {0x36, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, // 0x22 '"'
-    {0x36, 0x36, 0x7F, 0x36, 0x7F, 0x36, 0x36, 0x00}, // 0x23 '#'
-    {0x0C, 0x3E, 0x03, 0x1E, 0x30, 0x1F, 0x0C, 0x00}, // 0x24 '$'
-    {0x00, 0x63, 0x33, 0x18, 0x0C, 0x66, 0x63, 0x00}, // 0x25 '%'
-    {0x1C, 0x36, 0x1C, 0x6E, 0x3B, 0x33, 0x6E, 0x00}, // 0x26 '&'
-    {0x06, 0x06, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00}, // 0x27 '\''
-    {0x18, 0x0C, 0x06, 0x06, 0x06, 0x0C, 0x18, 0x00}, // 0x28 '('
-    {0x06, 0x0C, 0x18, 0x18, 0x18, 0x0C, 0x06, 0x00}, // 0x29 ')'
-    {0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00}, // 0x2A '*'
-    {0x00, 0x0C, 0x0C, 0x3F, 0x0C, 0x0C, 0x00, 0x00}, // 0x2B '+'
-    {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x06}, // 0x2C ','
-    {0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x00}, // 0x2D '-'
-    {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00}, // 0x2E '.'
-    {0x60, 0x30, 0x18, 0x0C, 0x06, 0x03, 0x01, 0x00}, // 0x2F '/'
-    {0x3E, 0x63, 0x73, 0x7B, 0x6F, 0x67, 0x3E, 0x00}, // 0x30 '0'
-    {0x0C, 0x0E, 0x0C, 0x0C, 0x0C, 0x0C, 0x3F, 0x00}, // 0x31 '1'
-    {0x1E, 0x33, 0x30, 0x1C, 0x06, 0x33, 0x3F, 0x00}, // 0x32 '2'
-    {0x1E, 0x33, 0x30, 0x1C, 0x30, 0x33, 0x1E, 0x00}, // 0x33 '3'
-    {0x38, 0x3C, 0x36, 0x33, 0x7F, 0x30, 0x78, 0x00}, // 0x34 '4'
-    {0x3F, 0x03, 0x1F, 0x30, 0x30, 0x33, 0x1E, 0x00}, // 0x35 '5'
-    {0x1C, 0x06, 0x03, 0x1F, 0x33, 0x33, 0x1E, 0x00}, // 0x36 '6'
-    {0x3F, 0x33, 0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x00}, // 0x37 '7'
-    {0x1E, 0x33, 0x33, 0x1E, 0x33, 0x33, 0x1E, 0x00}, // 0x38 '8'
-    {0x1E, 0x33, 0x33, 0x3E, 0x30, 0x18, 0x0E, 0x00}, // 0x39 '9'
-    {0x00, 0x0C, 0x0C, 0x00, 0x00, 0x0C, 0x0C, 0x00}, // 0x3A ':'
-    {0x00, 0x0C, 0x0C, 0x00, 0x00, 0x0C, 0x0C, 0x06}, // 0x3B ';'
-    {0x18, 0x0C, 0x06, 0x03, 0x06, 0x0C, 0x18, 0x00}, // 0x3C '<'
-    {0x00, 0x00, 0x3F, 0x00, 0x00, 0x3F, 0x00, 0x00}, // 0x3D '='
-    {0x06, 0x0C, 0x18, 0x30, 0x18, 0x0C, 0x06, 0x00}, // 0x3E '>'
-    {0x1E, 0x33, 0x30, 0x18, 0x0C, 0x00, 0x0C, 0x00}, // 0x3F '?'
-    {0x3E, 0x63, 0x7B, 0x7B, 0x7B, 0x03, 0x1E, 0x00}, // 0x40 '@'
-    {0x0C, 0x1E, 0x33, 0x33, 0x3F, 0x33, 0x33, 0x00}, // 0x41 'A'
-    {0x3F, 0x66, 0x66, 0x3E, 0x66, 0x66, 0x3F, 0x00}, // 0x42 'B'
-    {0x3C, 0x66, 0x03, 0x03, 0x03, 0x66, 0x3C, 0x00}, // 0x43 'C'
-    {0x1F, 0x36, 0x66, 0x66, 0x66, 0x36, 0x1F, 0x00}, // 0x44 'D'
-    {0x7F, 0x46, 0x16, 0x1E, 0x16, 0x46, 0x7F, 0x00}, // 0x45 'E'
-    {0x7F, 0x46, 0x16, 0x1E, 0x16, 0x06, 0x0F, 0x00}, // 0x46 'F'
-    {0x3C, 0x66, 0x03, 0x03, 0x73, 0x66, 0x7C, 0x00}, // 0x47 'G'
-    {0x33, 0x33, 0x33, 0x3F, 0x33, 0x33, 0x33, 0x00}, // 0x48 'H'
-    {0x1E, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00}, // 0x49 'I'
-    {0x78, 0x30, 0x30, 0x30, 0x33, 0x33, 0x1E, 0x00}, // 0x4A 'J'
-    {0x67, 0x66, 0x36, 0x1E, 0x36, 0x66, 0x67, 0x00}, // 0x4B 'K'
-    {0x0F, 0x06, 0x06, 0x06, 0x46, 0x66, 0x7F, 0x00}, // 0x4C 'L'
-    {0x63, 0x77, 0x7F, 0x7F, 0x6B, 0x63, 0x63, 0x00}, // 0x4D 'M'
-    {0x63, 0x67, 0x6F, 0x7B, 0x73, 0x63, 0x63, 0x00}, // 0x4E 'N'
-    {0x1C, 0x36, 0x63, 0x63, 0x63, 0x36, 0x1C, 0x00}, // 0x4F 'O'
-    {0x3F, 0x66, 0x66, 0x3E, 0x06, 0x06, 0x0F, 0x00}, // 0x50 'P'
-    {0x1E, 0x33, 0x33, 0x33, 0x3B, 0x1E, 0x38, 0x00}, // 0x51 'Q'
-    {0x3F, 0x66, 0x66, 0x3E, 0x36, 0x66, 0x67, 0x00}, // 0x52 'R'
-    {0x1E, 0x33, 0x07, 0x0E, 0x38, 0x33, 0x1E, 0x00}, // 0x53 'S'
-    {0x3F, 0x2D, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00}, // 0x54 'T'
-    {0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x3F, 0x00}, // 0x55 'U'
-    {0x33, 0x33, 0x33, 0x33, 0x33, 0x1E, 0x0C, 0x00}, // 0x56 'V'
-    {0x63, 0x63, 0x63, 0x6B, 0x7F, 0x77, 0x63, 0x00}, // 0x57 'W'
-    {0x63, 0x63, 0x36, 0x1C, 0x1C, 0x36, 0x63, 0x00}, // 0x58 'X'
-    {0x33, 0x33, 0x33, 0x1E, 0x0C, 0x0C, 0x1E, 0x00}, // 0x59 'Y'
-    {0x7F, 0x63, 0x31, 0x18, 0x4C, 0x66, 0x7F, 0x00}, // 0x5A 'Z'
-    {0x1E, 0x06, 0x06, 0x06, 0x06, 0x06, 0x1E, 0x00}, // 0x5B '['
-    {0x03, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x40, 0x00}, // 0x5C '\'
-    {0x1E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x1E, 0x00}, // 0x5D ']'
-    {0x08, 0x1C, 0x36, 0x63, 0x00, 0x00, 0x00, 0x00}, // 0x5E '^'
-    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF}, // 0x5F '_'
-    {0x0C, 0x0C, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00}, // 0x60 '`'
-    {0x00, 0x00, 0x1E, 0x30, 0x3E, 0x33, 0x6E, 0x00}, // 0x61 'a'
-    {0x07, 0x06, 0x06, 0x3E, 0x66, 0x66, 0x3B, 0x00}, // 0x62 'b'
-    {0x00, 0x00, 0x1E, 0x33, 0x03, 0x33, 0x1E, 0x00}, // 0x63 'c'
-    {0x38, 0x30, 0x30, 0x3e, 0x33, 0x33, 0x6E, 0x00}, // 0x64 'd'
-    {0x00, 0x00, 0x1E, 0x33, 0x3f, 0x03, 0x1E, 0x00}, // 0x65 'e'
-    {0x1C, 0x36, 0x06, 0x0f, 0x06, 0x06, 0x0F, 0x00}, // 0x66 'f'
-    {0x00, 0x00, 0x6E, 0x33, 0x33, 0x3E, 0x30, 0x1F}, // 0x67 'g'
-    {0x07, 0x06, 0x36, 0x6E, 0x66, 0x66, 0x67, 0x00}, // 0x68 'h'
-    {0x0C, 0x00, 0x0E, 0x0C, 0x0C, 0x0C, 0x1E, 0x00}, // 0x69 'i'
-    {0x30, 0x00, 0x30, 0x30, 0x30, 0x33, 0x33, 0x1E}, // 0x6A 'j'
-    {0x07, 0x06, 0x66, 0x36, 0x1E, 0x36, 0x67, 0x00}, // 0x6B 'k'
-    {0x0E, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00}, // 0x6C 'l'
-    {0x00, 0x00, 0x33, 0x7F, 0x7F, 0x6B, 0x63, 0x00}, // 0x6D 'm'
-    {0x00, 0x00, 0x1F, 0x33, 0x33, 0x33, 0x33, 0x00}, // 0x6E 'n'
-    {0x00, 0x00, 0x1E, 0x33, 0x33, 0x33, 0x1E, 0x00}, // 0x6F 'o'
-    {0x00, 0x00, 0x3B, 0x66, 0x66, 0x3E, 0x06, 0x0F}, // 0x70 'p'
-    {0x00, 0x00, 0x6E, 0x33, 0x33, 0x3E, 0x30, 0x78}, // 0x71 'q'
-    {0x00, 0x00, 0x3B, 0x6E, 0x66, 0x06, 0x0F, 0x00}, // 0x72 'r'
-    {0x00, 0x00, 0x3E, 0x03, 0x1E, 0x30, 0x1F, 0x00}, // 0x73 's'
-    {0x08, 0x0C, 0x3E, 0x0C, 0x0C, 0x2C, 0x18, 0x00}, // 0x74 't'
-    {0x00, 0x00, 0x33, 0x33, 0x33, 0x33, 0x6E, 0x00}, // 0x75 'u'
-    {0x00, 0x00, 0x33, 0x33, 0x33, 0x1E, 0x0C, 0x00}, // 0x76 'v'
-    {0x00, 0x00, 0x63, 0x6B, 0x7F, 0x7F, 0x36, 0x00}, // 0x77 'w'
-    {0x00, 0x00, 0x63, 0x36, 0x1C, 0x36, 0x63, 0x00}, // 0x78 'x'
-    {0x00, 0x00, 0x33, 0x33, 0x33, 0x3E, 0x30, 0x1F}, // 0x79 'y'
-    {0x00, 0x00, 0x3F, 0x19, 0x0C, 0x26, 0x3F, 0x00}, // 0x7A 'z'
-    {0x38, 0x0C, 0x0C, 0x07, 0x0C, 0x0C, 0x38, 0x00}, // 0x7B '{'
-    {0x18, 0x18, 0x18, 0x00, 0x18, 0x18, 0x18, 0x00}, // 0x7C '|'
-    {0x07, 0x0C, 0x0C, 0x38, 0x0C, 0x0C, 0x07, 0x00}, // 0x7D '}'
-    {0x6E, 0x3B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, // 0x7E '~'
-};
-
-// ── Internal helpers ──────────────────────────────────────────────────────────
-
-static inline uint32_t xToCycles(int x)
+// ── Receive task (Core 0) ─────────────────────────────────────────────────────
+// Serial.begin() is called here so the UART ISR is allocated to Core 0.
+// videoTask on Core 1 permanently masks Core 1 interrupts via rsil — calling
+// Serial.begin() from setup() (Core 1) would block the ISR forever.
+//
+// Protocol: 4-byte sync [0xAB 0xCD 0xEF 0x01] + FRAME_BYTES raw 1-bit pixels.
+void receiveTask(void *)
 {
-  if (x < 0)
-    x = 0;
-  if (x >= SCREEN_W)
-    x = SCREEN_W - 1;
-  return CYCLES_HSYNC + (uint32_t)((long)x * CYCLES_ACTIVE / SCREEN_W);
-}
+  Serial.setRxBufferSize(8192);
+  Serial.begin(921600);
+  Serial.setTimeout(1000);
 
-static void addSpan(int y, int xLeft, int xRight)
-{
-  if (y < 0 || y >= SCREEN_H)
-    return;
-  if (xLeft > xRight)
-    return;
-  if (xLeft >= SCREEN_W)
-    return;
-  if (xRight < 0)
-    return;
+  static const uint8_t SYNC_MAGIC[4] = {0xAB, 0xCD, 0xEF, 0x01};
 
-  LineSegs &s = segs[y];
-  if (s.count + 2 > MAX_TOGGLES)
-    return;
-
-  uint32_t cL = xToCycles(max(xLeft, 0));
-  uint32_t cR = xToCycles(min(xRight, SCREEN_W - 1));
-
-  auto insert = [&](uint32_t v)
+  while (true)
   {
-    int i = s.count++;
-    s.toggle[i] = v;
-    while (i > 0 && s.toggle[i - 1] > s.toggle[i])
+    // Scan byte-by-byte for the 4-byte sync header
+    int matched = 0;
+    while (matched < 4)
     {
-      uint32_t tmp = s.toggle[i - 1];
-      s.toggle[i - 1] = s.toggle[i];
-      s.toggle[i] = tmp;
-      i--;
+      int c = Serial.read();
+      if (c < 0) { vTaskDelay(1); continue; }
+      if ((uint8_t)c == SYNC_MAGIC[matched])
+        matched++;
+      else
+        matched = ((uint8_t)c == SYNC_MAGIC[0]) ? 1 : 0;
     }
-  };
-  insert(cL);
-  insert(cR);
-}
 
-// ── Public API ────────────────────────────────────────────────────────────────
+    // Write into the buffer videoTask is NOT currently displaying
+    int write_buf = 1 - display_idx;
+    uint8_t *dst  = (uint8_t *)framebuf[write_buf];
 
-void clearFrame()
-{
-  for (int y = 0; y < SCREEN_H; y++)
-    segs[y].count = 0;
-}
-
-void drawLine(int x0, int y0, int x1, int y1, int thickness = 1)
-{
-  int dx = abs(x1 - x0), dy = abs(y1 - y0);
-  int sx = x0 < x1 ? 1 : -1;
-  int sy = y0 < y1 ? 1 : -1;
-  int half = thickness / 2;
-
-  if (dy == 0)
-  {
-    // Perfectly horizontal — one span per thickness row
-    int xL = min(x0, x1);
-    int xR = max(x0, x1);
-    for (int t = -half; t < thickness - half; t++)
-      addSpan(y0 + t, xL, xR);
-    return;
-  }
-
-  if (dx == 0)
-  {
-    // Perfectly vertical — one span per row
-    int yT = min(y0, y1);
-    int yB = max(y0, y1);
-    for (int y = yT; y <= yB; y++)
-      addSpan(y, x0 - half, x0 + half);
-    return;
-  }
-
-  if (dx >= dy)
-  {
-    // Mostly horizontal — group pixels by Y, one span per Y level
-    int err = dx / 2;
-    int y = y0;
-    int spanX0 = x0;
-
-    for (int x = x0;; x += sx)
+    size_t got = 0;
+    while (got < FRAME_BYTES)
     {
-      bool isLast = (x == x1);
-      int nextErr = err - dy;
-      bool willStep = (nextErr < 0);
-
-      if (willStep || isLast)
-      {
-        for (int t = -half; t < thickness - half; t++)
-          addSpan(y + t, min(spanX0, x), max(spanX0, x));
-        spanX0 = x + sx;
-        if (willStep)
-          y += sy;
-      }
-
-      err = willStep ? nextErr + dx : nextErr;
-      if (isLast)
-        break;
+      size_t n = Serial.readBytes(dst + got, FRAME_BYTES - got);
+      if (n == 0) break;  // timeout — discard partial frame, re-sync
+      got += n;
     }
-  }
-  else
-  {
-    // Mostly vertical — one span per scanline
-    int err = dy / 2;
-    int x = x0;
-    int prevX = x0;
-    for (int y = y0; y != y1 + sy; y += sy)
-    {
-      int spanL = min(prevX, x) - half;
-      int spanR = max(prevX, x) + half;
-      addSpan(y, spanL, spanR);
-      prevX = x;
-      err -= dx;
-      if (err < 0)
-      {
-        x += sx;
-        err += dy;
-      }
-    }
+
+    // Only flip when the full frame arrived cleanly
+    if (got == FRAME_BYTES)
+      display_idx = write_buf;
   }
 }
 
-void drawTriangle(int x0, int y0, int x1, int y1, int x2, int y2, int thickness = 1)
-{
-  drawLine(x0, y0, x1, y1, thickness);
-  drawLine(x1, y1, x2, y2, thickness);
-  drawLine(x2, y2, x0, y0, thickness);
-}
-
-void drawTriangleFilled(int x0, int y0, int x1, int y1, int x2, int y2)
-{
-  // Sort vertices by Y
-  if (y0 > y1)
-  {
-    int t;
-    t = x0;
-    x0 = x1;
-    x1 = t;
-    t = y0;
-    y0 = y1;
-    y1 = t;
-  }
-  if (y1 > y2)
-  {
-    int t;
-    t = x1;
-    x1 = x2;
-    x2 = t;
-    t = y1;
-    y1 = y2;
-    y2 = t;
-  }
-  if (y0 > y1)
-  {
-    int t;
-    t = x0;
-    x0 = x1;
-    x1 = t;
-    t = y0;
-    y0 = y1;
-    y1 = t;
-  }
-
-  // Clamp scanline range to screen
-  int yStart = max(y0, 0);
-  int yEnd = min(y2, SCREEN_H - 1);
-
-  for (int y = yStart; y <= yEnd; y++)
-  {
-    // Long edge x0->x2
-    int xL = (y2 != y0)
-                 ? x0 + (x2 - x0) * (y - y0) / (y2 - y0)
-                 : x0;
-
-    // Short edges: top half x0->x1, bottom half x1->x2
-    int xR;
-    if (y <= y1)
-      xR = (y1 != y0)
-               ? x0 + (x1 - x0) * (y - y0) / (y1 - y0)
-               : x0;
-    else
-      xR = (y2 != y1)
-               ? x1 + (x2 - x1) * (y - y1) / (y2 - y1)
-               : x1;
-
-    if (xL > xR)
-    {
-      int t = xL;
-      xL = xR;
-      xR = t;
-    }
-    addSpan(y, xL, xR);
-  }
-}
-
-void drawCircle(int cx, int cy, int radius, int thickness = 3)
-{
-  int rOuter = radius + thickness;
-  int rInner = radius - thickness;
-
-  for (int y = 0; y < SCREEN_H; y++)
-  {
-    int dy = y - cy;
-    long dyX = (long)dy * ASPECT_DEN / ASPECT_NUM;
-
-    long discOuter = (long)rOuter * rOuter - dyX * dyX;
-    if (discOuter < 0)
-      continue;
-
-    int xOL = cx - (int)sqrtf((float)discOuter);
-    int xOR = cx + (int)sqrtf((float)discOuter);
-
-    long discInner = (long)rInner * rInner - dyX * dyX;
-
-    if (discInner <= 0)
-    {
-      addSpan(y, xOL, xOR);
-    }
-    else
-    {
-      int xIL = cx - (int)sqrtf((float)discInner);
-      int xIR = cx + (int)sqrtf((float)discInner);
-      addSpan(y, xOL, xIL);
-      addSpan(y, xIR, xOR);
-    }
-  }
-}
-
-void drawRect(int x, int y, int w, int h)
-{
-  for (int row = y; row < y + h; row++)
-    addSpan(row, x, x + w - 1);
-}
-
-void drawRectOutline(int x, int y, int w, int h, int hThickness = 2, int vThickness = 6)
-{
-  for (int t = 0; t < hThickness; t++)
-  {
-    addSpan(y + t, x, x + w - 1);
-    addSpan(y + h - 1 - t, x, x + w - 1);
-  }
-  for (int row = y + hThickness; row < y + h - hThickness; row++)
-  {
-    addSpan(row, x, x + vThickness - 1);
-    addSpan(row, x + w - vThickness, x + w - 1);
-  }
-}
-
-void drawText(int x, int y, const char *str, int scale = 1)
-{
-  int curX = x;
-  for (int ci = 0; str[ci] != '\0'; ci++)
-  {
-    uint8_t c = (uint8_t)str[ci];
-    if (c < 0x20 || c > 0x7E)
-    {
-      curX += 8 * scale;
-      continue;
-    }
-    const uint8_t *glyph = font8x8[c - 0x20];
-    for (int row = 0; row < 8; row++)
-    {
-      uint8_t bits = pgm_read_byte(&glyph[row]);
-      for (int sr = 0; sr < scale; sr++)
-      {
-        int scanY = y + row * scale + sr;
-        int px = 0;
-        while (px < 8)
-        {
-          while (px < 8 && !(bits & (0x01 << px)))
-            px++;
-          if (px >= 8)
-            break;
-          int runStart = px;
-          while (px < 8 && (bits & (0x01 << px)))
-            px++;
-          int runEnd = px - 1;
-          addSpan(scanY,
-                  curX + runStart * scale,
-                  curX + (runEnd + 1) * scale - 1);
-        }
-      }
-    }
-    curX += 8 * scale + scale;
-  }
-}
-
-// ── Scene ─────────────────────────────────────────────────────────────────────
-// Put all your draw calls here. Called once per frame during vsync.
-static void buildFrame()
-{
-  clearFrame();
-  drawText(50, 50, "Hello calc discord :)", 2);
-  drawRectOutline(10, 20, 630, 300, 2);
-  drawCircle(80, 80, 20, 3);
-  drawLine(90, 150, 500, 220, 3);
-  drawTriangle(20, 30, 490, 30, 250, 150, 2);
-}
-
-// ── Video task ────────────────────────────────────────────────────────────────
+// ── Video task (Core 1) ───────────────────────────────────────────────────────
 void IRAM_ATTR videoTask(void *)
 {
   DISABLE_TASK_INTERRUPTS();
 
-  // Build first frame before video starts
-  buildFrame();
+  const uint32_t px_step = CYCLES_ACTIVE / SCREEN_W;
 
   while (true)
   {
-    // ── Active video lines 0-349 ──────────────────────────────────────────
+    // Snapshot once so every line in this frame reads the same buffer
+    int buf = display_idx;
+
+    // ── Active lines ──────────────────────────────────────────────────────
     for (int y = 0; y < SCREEN_H; y++)
     {
       uint32_t t = ccount();
-      const LineSegs &s = segs[y];
+      const uint8_t *row = framebuf[buf][y];
 
       *GPIO_CLEAR = video_bit;
-      *GPIO_SET = vsync_bit;
+      *GPIO_SET   = vsync_bit;
       *GPIO_CLEAR = hsync_bit;
-      while ((ccount() - t) < CYCLES_HSYNC)
-        ;
+      while ((ccount() - t) < CYCLES_HSYNC) {}
       *GPIO_SET = hsync_bit;
 
-      bool on = false;
-      for (int i = 0; i < s.count; i++)
+      uint32_t px_offset = CYCLES_HSYNC;
+      for (int b = 0; b < BYTES_PER_ROW; b++)
       {
-        while ((ccount() - t) < s.toggle[i])
-          ;
-        if (!on)
-          *GPIO_SET = video_bit;
-        else
-          *GPIO_CLEAR = video_bit;
-        on = !on;
+        uint8_t byte = row[b];
+        uint8_t mask = 0x80;
+        for (int i = 0; i < 8; i++)
+        {
+          while ((ccount() - t) < px_offset) {}
+          if (byte & mask) *GPIO_SET   = video_bit;
+          else             *GPIO_CLEAR = video_bit;
+          mask >>= 1;
+          px_offset += px_step;
+        }
       }
       *GPIO_CLEAR = video_bit;
 
-      while ((ccount() - t) < CYCLES_PER_LINE)
-        ;
+      while ((ccount() - t) < CYCLES_PER_LINE) {}
     }
 
-    // ── Build next frame during vsync gap ─────────────────────────────────
-    buildFrame();
-
-    // ── VSync pulse lines 350-352 ─────────────────────────────────────────
+    // ── VSync pulse (3 lines) ─────────────────────────────────────────────
     for (int y = 350; y < 353; y++)
     {
       uint32_t t = ccount();
       *GPIO_CLEAR = video_bit;
       *GPIO_CLEAR = vsync_bit;
       *GPIO_CLEAR = hsync_bit;
-      while ((ccount() - t) < CYCLES_HSYNC)
-        ;
+      while ((ccount() - t) < CYCLES_HSYNC) {}
       *GPIO_SET = hsync_bit;
-      while ((ccount() - t) < CYCLES_PER_LINE)
-        ;
+      while ((ccount() - t) < CYCLES_PER_LINE) {}
       FEED_WDT();
     }
 
-    // ── VSync back porch lines 353-369 ────────────────────────────────────
+    // ── Back porch (17 lines) ─────────────────────────────────────────────
     for (int y = 353; y < 370; y++)
     {
       uint32_t t = ccount();
       *GPIO_CLEAR = video_bit;
-      *GPIO_SET = vsync_bit;
+      *GPIO_SET   = vsync_bit;
       *GPIO_CLEAR = hsync_bit;
-      while ((ccount() - t) < CYCLES_HSYNC)
-        ;
+      while ((ccount() - t) < CYCLES_HSYNC) {}
       *GPIO_SET = hsync_bit;
-      while ((ccount() - t) < CYCLES_PER_LINE)
-        ;
+      while ((ccount() - t) < CYCLES_PER_LINE) {}
     }
   }
 }
@@ -536,8 +168,6 @@ void IRAM_ATTR videoTask(void *)
 // ── Setup ─────────────────────────────────────────────────────────────────────
 void setup()
 {
-  Serial.begin(115200);
-
   vsync_bit = (1UL << PIN_VSYNC);
   video_bit = (1UL << PIN_VIDEO);
   hsync_bit = (1UL << PIN_HSYNC);
@@ -547,15 +177,18 @@ void setup()
   WRITE_PERI_REG(RTC_CNTL_WDTWPROTECT_REG, 0);
   disableCore0WDT();
 
+  memset(framebuf, 0, sizeof(framebuf));
+
   pinMode(PIN_VIDEO, OUTPUT);
   pinMode(PIN_HSYNC, OUTPUT);
   pinMode(PIN_VSYNC, OUTPUT);
 
-  *GPIO_SET = (1UL << PIN_HSYNC);
-  *GPIO_SET = (1UL << PIN_VSYNC);
+  *GPIO_SET   = (1UL << PIN_HSYNC);
+  *GPIO_SET   = (1UL << PIN_VSYNC);
   *GPIO_CLEAR = (1UL << PIN_VIDEO);
 
-  xTaskCreatePinnedToCore(videoTask, "video", 4096, NULL, 24, NULL, 1);
+  xTaskCreatePinnedToCore(receiveTask, "recv",  4096, NULL,  5, NULL, 0);
+  xTaskCreatePinnedToCore(videoTask,   "video", 4096, NULL, 24, NULL, 1);
 }
 
 void loop()
