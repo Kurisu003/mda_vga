@@ -7,14 +7,18 @@ Usage:
     python stream.py <source> <port>
 
     source  path to a video file (any format ffmpeg supports),
-            '0' / '1' / ... for webcam index, or
-            'text' for interactive text/typing mode
+            '0' / '1' / ... for webcam index,
+            'text' for interactive text/typing mode, or
+            'clock', 'clock:flip', 'clock:analog' for clock mode
     port    serial port, e.g. /dev/ttyACM0 or COM3
 
 Examples:
     python stream.py video.mkv /dev/ttyACM0
     python stream.py 0 /dev/ttyACM0
     python stream.py text /dev/ttyACM0
+    python stream.py clock /dev/ttyACM0
+    python stream.py clock:flip /dev/ttyACM0
+    python stream.py clock:analog /dev/ttyACM0
 
 Dependencies:
     pip install pyserial pillow numpy
@@ -29,6 +33,7 @@ import sys
 import time
 import subprocess
 import shutil
+import datetime, math
 
 try:
     import serial
@@ -538,6 +543,279 @@ def start_audio(path):
     )
 
 
+# ── Clock mode ────────────────────────────────────────────────────────────────
+
+_SEG_MAP = {
+    '0': 'abcdef',  '1': 'bc',      '2': 'abdeg',
+    '3': 'abcdg',   '4': 'bcfg',    '5': 'acdfg',
+    '6': 'acdefg',  '7': 'abc',     '8': 'abcdefg',
+    '9': 'abcdfg',
+}
+
+
+_FONT_CACHE: dict = {}
+
+def _font(size):
+    if size in _FONT_CACHE:
+        return _FONT_CACHE[size]
+    candidates = [
+        "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
+        "/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+    ]
+    for p in candidates:
+        try:
+            fnt = ImageFont.truetype(p, size)
+            _FONT_CACHE[size] = fnt
+            return fnt
+        except (IOError, OSError):
+            pass
+    try:
+        fnt = ImageFont.load_default(size=size)
+    except TypeError:
+        fnt = ImageFont.load_default()
+    _FONT_CACHE[size] = fnt
+    return fnt
+
+
+def _draw_7seg(draw, x, y, w, h, ch, t=4, color=255):
+    segs = _SEG_MAP.get(ch, '')
+    m    = y + h // 2
+    if 'a' in segs: draw.rectangle([x + t,     y,         x + w - t, y + t    ], fill=color)
+    if 'b' in segs: draw.rectangle([x + w - t, y + t,     x + w,     m - 1    ], fill=color)
+    if 'c' in segs: draw.rectangle([x + w - t, m + 1,     x + w,     y + h - t], fill=color)
+    if 'd' in segs: draw.rectangle([x + t,     y + h - t, x + w - t, y + h    ], fill=color)
+    if 'e' in segs: draw.rectangle([x,         m + 1,     x + t,     y + h - t], fill=color)
+    if 'f' in segs: draw.rectangle([x,         y + t,     x + t,     m - 1    ], fill=color)
+    if 'g' in segs: draw.rectangle([x + t,     m - t//2,  x + w - t, m + t//2 ], fill=color)
+
+
+def render_digital_clock(now):
+    img  = Image.new('L', (SCREEN_W, SCREEN_H), 0)
+    draw = ImageDraw.Draw(img)
+
+    dw, dh  = 34, 60
+    dgap    = 5         # gap between the two digits of a pair
+    cw, gap = 16, 16   # colon width, space after colon before next pair
+    t       = 4
+
+    total_w = 6 * dw + 3 * dgap + 2 * (cw + gap)
+    x       = (SCREEN_W - total_w) // 2
+    y       = (SCREEN_H - dh) // 2 - 10
+
+    ts       = now.strftime('%H%M%S')
+    blink_on = now.microsecond < 500_000
+
+    for gi, pair in enumerate((ts[0:2], ts[2:4], ts[4:6])):
+        for di, ch in enumerate(pair):
+            _draw_7seg(draw, x, y, dw, dh, ch, t)
+            x += dw
+            if di == 0:
+                x += dgap
+        if gi < 2:
+            if blink_on:
+                cx  = x + cw // 2
+                r   = 4
+                cy1 = y + dh // 3
+                cy2 = y + 2 * dh // 3
+                draw.ellipse([cx - r, cy1 - r, cx + r, cy1 + r], fill=255)
+                draw.ellipse([cx - r, cy2 - r, cx + r, cy2 + r], fill=255)
+            x += cw + gap
+
+    font = _font(16)
+    ds   = now.strftime('%A, %B %d %Y')
+    try:
+        bb = draw.textbbox((0, 0), ds, font=font)
+        tw = bb[2] - bb[0]
+    except AttributeError:
+        tw = len(ds) * 7
+    draw.text(((SCREEN_W - tw) // 2, y + dh + 10), ds, fill=180, font=font)
+
+    return np.array(img, dtype=np.uint8)
+
+
+class _FlipState:
+    ANIM_DUR = 0.4
+
+    def __init__(self):
+        self.digits = [''] * 6
+        self.anims  = {}
+
+    def tick(self, new_digits):
+        t = time.perf_counter()
+        for i, (old, new) in enumerate(zip(self.digits, new_digits)):
+            if old != new and old:
+                self.anims[i] = (t, old)
+        self.digits = list(new_digits)
+
+    def state_for(self, i):
+        new_ch = self.digits[i]
+        if i not in self.anims:
+            return new_ch, None, 1.0
+        start_t, old_ch = self.anims[i]
+        progress = (time.perf_counter() - start_t) / self.ANIM_DUR
+        if progress >= 1.0:
+            del self.anims[i]
+            return new_ch, None, 1.0
+        return new_ch, old_ch, progress
+
+
+def _draw_flip_card(base_img, x, y, w, h, font, new_ch, old_ch, progress):
+    mid    = y + h // 2
+    half_h = h // 2
+    bg, fg = 35, 230
+
+    try:
+        nearest = Image.Resampling.NEAREST
+    except AttributeError:
+        nearest = Image.NEAREST
+
+    def make_card(ch):
+        tmp = Image.new('L', (w, h), bg)
+        td  = ImageDraw.Draw(tmp)
+        try:
+            bb = td.textbbox((0, 0), ch, font=font)
+            tx = (w - (bb[2] - bb[0])) // 2 - bb[0]
+            ty = (h - (bb[3] - bb[1])) // 2 - bb[1]
+        except AttributeError:
+            tx, ty = w // 4, h // 4
+        td.text((tx, ty), ch, fill=fg, font=font)
+        return tmp
+
+    if old_ch is None or progress >= 1.0:
+        base_img.paste(make_card(new_ch), (x, y))
+    else:
+        new_card = make_card(new_ch)
+        old_card = make_card(old_ch)
+        blank    = Image.new('L', (w, half_h), bg)
+
+        if progress < 0.5:
+            # Old top squishes downward toward the mid-line (card folding away)
+            fold_h  = max(1, int(half_h * (1.0 - 2.0 * progress)))
+            old_top = old_card.crop((0, 0, w, half_h)).resize((w, fold_h), nearest)
+            base_img.paste(blank, (x, y))
+            base_img.paste(old_top, (x, mid - fold_h))
+            base_img.paste(old_card.crop((0, half_h, w, h)), (x, mid))
+        else:
+            # New top grows upward from the mid-line (new card unfolding)
+            grow_h  = max(1, int(half_h * (2.0 * progress - 1.0)))
+            new_top = new_card.crop((0, 0, w, half_h)).resize((w, grow_h), nearest)
+            base_img.paste(blank, (x, y))
+            base_img.paste(new_top, (x, mid - grow_h))
+            base_img.paste(new_card.crop((0, half_h, w, h)), (x, mid))
+
+    draw = ImageDraw.Draw(base_img)
+    draw.rectangle([x,     mid - 1, x + w - 1, mid - 1], fill=0)
+    draw.rectangle([x,     mid,     x + w - 1, mid    ], fill=60)
+    draw.rectangle([x, y, x + w - 1, y + h - 1], outline=70)
+
+
+def render_flip_clock(now, state):
+    img  = Image.new('L', (SCREEN_W, SCREEN_H), 0)
+    font = _font(52)
+    cw, ch = 42, 74
+    gap    = 3
+    sep    = 14
+
+    total_w = 3 * (2 * cw + gap) + 2 * sep
+    x0  = (SCREEN_W - total_w) // 2
+    y0  = (SCREEN_H - ch) // 2
+
+    ts = now.strftime('%H%M%S')
+    state.tick(list(ts))
+
+    x = x0
+    for gi in range(3):
+        for di in range(2):
+            idx        = gi * 2 + di
+            n, o, prog = state.state_for(idx)
+            _draw_flip_card(img, x, y0, cw, ch, font, n, o, prog)
+            x += cw
+            if di == 0:
+                x += gap
+        if gi < 2:
+            draw = ImageDraw.Draw(img)
+            dx  = x + sep // 2
+            r   = 3
+            cy1 = y0 + ch // 3
+            cy2 = y0 + 2 * ch // 3
+            draw.ellipse([dx - r, cy1 - r, dx + r, cy1 + r], fill=200)
+            draw.ellipse([dx - r, cy2 - r, dx + r, cy2 + r], fill=200)
+            x += sep
+
+    return np.array(img, dtype=np.uint8)
+
+
+def render_analog_clock(now):
+    img  = Image.new('L', (SCREEN_W, SCREEN_H), 0)
+    draw = ImageDraw.Draw(img)
+
+    cx, cy = SCREEN_W // 2, SCREEN_H // 2
+
+    # 640×350 VGA on a 4:3 monitor stretches each row to fill the full height,
+    # making logical y-pixels physically taller than x-pixels.  Use separate
+    # x/y radii so the face appears circular rather than a vertical oval.
+    Ry = cy - 4
+    Rx = int(Ry * SCREEN_W * 3 // (SCREEN_H * 4))
+
+    draw.ellipse([cx - Rx, cy - Ry, cx + Rx, cy + Ry], outline=200)
+
+    for i in range(60):
+        angle  = 2 * math.pi * i / 60
+        sa, ca = math.sin(angle), math.cos(angle)
+        f_out  = 1.0
+        f_in   = (Ry - 14) / Ry if i % 5 == 0 else (Ry - 6) / Ry
+        lw     = 3 if i % 5 == 0 else 1
+        draw.line([cx + f_in  * Rx * sa, cy - f_in  * Ry * ca,
+                   cx + f_out * Rx * sa, cy - f_out * Ry * ca],
+                  fill=200, width=lw)
+
+    h_ang = 2 * math.pi * (now.hour % 12 + now.minute / 60 + now.second / 3600) / 12
+    m_ang = 2 * math.pi * (now.minute + now.second / 60) / 60
+    s_ang = 2 * math.pi * (now.second + now.microsecond / 1_000_000) / 60
+
+    for angle, frac, lw in [
+        (h_ang, 0.45, 5),
+        (m_ang, 0.65, 3),
+        (s_ang, 0.78, 2),
+    ]:
+        sa, ca = math.sin(angle), math.cos(angle)
+        draw.line([cx, cy, cx + frac * Rx * sa, cy - frac * Ry * ca],
+                  fill=255, width=lw)
+
+    draw.ellipse([cx - 4, cy - 4, cx + 4, cy + 4], fill=255)
+
+    return np.array(img, dtype=np.uint8)
+
+
+def clock_mode(ser, style='digital'):
+    flip_st   = _FlipState()
+    frame_dur = 1.0 / 15.0
+
+    print(f"Clock mode [{style}]  —  Ctrl-C to stop\n")
+    try:
+        while True:
+            t0  = time.perf_counter()
+            now = datetime.datetime.now()
+            if style == 'digital':
+                gray = render_digital_clock(now)
+            elif style == 'flip':
+                gray = render_flip_clock(now, flip_st)
+            else:
+                gray = render_analog_clock(now)
+            ser.write(SYNC + dither_gray(gray))
+            ser.flush()
+            wait = frame_dur - (time.perf_counter() - t0)
+            if wait > 0:
+                time.sleep(wait)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
@@ -557,7 +835,8 @@ def main():
     port      = sys.argv[2]
     is_text   = source == 'text'
     is_webcam = source.isdigit()
-    source_fps = get_source_fps(source) if not is_webcam and not is_text else 30.0
+    is_clock  = source.startswith('clock')
+    source_fps = get_source_fps(source) if not is_webcam and not is_text and not is_clock else 30.0
 
     ser = serial.Serial()
     ser.port     = port
@@ -575,6 +854,17 @@ def main():
     if is_text:
         try:
             text_mode(ser)
+        finally:
+            ser.close()
+        return
+
+    if is_clock:
+        style = source.split(':', 1)[1] if ':' in source else 'digital'
+        if style not in ('digital', 'flip', 'analog'):
+            ser.close()
+            sys.exit(f"Unknown clock style {style!r} — use digital, flip, or analog")
+        try:
+            clock_mode(ser, style)
         finally:
             ser.close()
         return
