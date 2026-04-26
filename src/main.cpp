@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <SPIFFS.h>
 #include "soc/rtc_cntl_reg.h"
 #include "soc/rtc_wdt.h"
 #include "soc/timer_group_struct.h"
@@ -51,6 +52,118 @@ static uint32_t DRAM_ATTR vsync_bit;
 static uint32_t DRAM_ATTR video_bit;
 static uint32_t DRAM_ATTR hsync_bit;
 
+// ── File-command protocol ─────────────────────────────────────────────────────
+// PC→MCU: [0xAB 0xCD 0xEF 0x02] + cmd(1) + arg_len(2 BE) + arg_bytes
+// MCU→PC: [0xAB 0xCD 0xEF 0x03] + status(1) + data_len(2 BE) + data_bytes
+#define CMD_BUF_SIZE  8192
+#define MC_CMD_LIST   0x01
+#define MC_CMD_READ   0x02
+#define MC_CMD_WRITE  0x03
+#define MC_CMD_DEL    0x04
+
+static uint8_t s_cmdBuf[CMD_BUF_SIZE + 1];
+static uint8_t s_rspBuf[CMD_BUF_SIZE];
+
+static const uint8_t RSP_SYNC[4] = {0xAB, 0xCD, 0xEF, 0x03};
+
+static void sendResponse(uint8_t status, const uint8_t *data, uint16_t dataLen)
+{
+  Serial.write(RSP_SYNC, 4);
+  Serial.write(status);
+  Serial.write((uint8_t)(dataLen >> 8));
+  Serial.write((uint8_t)(dataLen & 0xFF));
+  if (data && dataLen > 0)
+    Serial.write(data, dataLen);
+  Serial.flush();
+}
+
+static void cmdListDir(uint16_t /*pathLen*/)
+{
+  // SPIFFS root may not pass isDirectory() — don't check it, just open and iterate.
+  File root = SPIFFS.open("/");
+  if (!root) { sendResponse(0x01, nullptr, 0); return; }
+  uint16_t pos = 0;
+  File entry = root.openNextFile();
+  while (entry && pos < (uint16_t)(sizeof(s_rspBuf) - 64))
+  {
+    String name = String(entry.name());
+    if (name.startsWith("/")) name = name.substring(1);
+    // SPIFFS is flat; entries are files only
+    uint32_t sz   = (uint32_t)entry.size();
+    uint8_t  nlen = (uint8_t)min((int)name.length(), 255);
+    s_rspBuf[pos++] = 0;   // kind = file
+    s_rspBuf[pos++] = nlen;
+    memcpy(s_rspBuf + pos, name.c_str(), nlen);
+    pos += nlen;
+    s_rspBuf[pos++] = (uint8_t)(sz >> 24);
+    s_rspBuf[pos++] = (uint8_t)(sz >> 16);
+    s_rspBuf[pos++] = (uint8_t)(sz >> 8);
+    s_rspBuf[pos++] = (uint8_t)(sz & 0xFF);
+    entry.close();
+    entry = root.openNextFile();
+  }
+  root.close();
+  sendResponse(0x00, s_rspBuf, pos);
+}
+
+static void cmdReadFile(uint16_t pathLen)
+{
+  String path = String((char *)s_cmdBuf);
+  if (!path.startsWith("/")) path = "/" + path;
+  File f = SPIFFS.open(path, FILE_READ);
+  if (!f || f.isDirectory()) { if (f) f.close(); sendResponse(0x01, nullptr, 0); return; }
+  size_t got = f.read(s_rspBuf, min((size_t)f.size(), (size_t)sizeof(s_rspBuf)));
+  f.close();
+  sendResponse(0x00, s_rspBuf, (uint16_t)got);
+}
+
+static void cmdWriteFile(uint16_t argLen)
+{
+  if (argLen < 2) { sendResponse(0x01, nullptr, 0); return; }
+  uint16_t plen = ((uint16_t)s_cmdBuf[0] << 8) | s_cmdBuf[1];
+  if (plen + 2 > argLen) { sendResponse(0x01, nullptr, 0); return; }
+  char pathStr[256] = {};
+  memcpy(pathStr, s_cmdBuf + 2, min(plen, (uint16_t)255));
+  String path = String(pathStr);
+  if (!path.startsWith("/")) path = "/" + path;
+  uint8_t *fileData = s_cmdBuf + 2 + plen;
+  uint16_t fileLen  = argLen - 2 - plen;
+  File f = SPIFFS.open(path, FILE_WRITE);
+  if (!f) { sendResponse(0x01, nullptr, 0); return; }
+  f.write(fileData, fileLen);
+  f.close();
+  sendResponse(0x00, nullptr, 0);
+}
+
+static void cmdDeleteFile(uint16_t /*pathLen*/)
+{
+  String path = String((char *)s_cmdBuf);
+  if (!path.startsWith("/")) path = "/" + path;
+  sendResponse(SPIFFS.remove(path) ? 0x00 : 0x01, nullptr, 0);
+}
+
+static void handleCommand()
+{
+  uint8_t cmd = 0;
+  { int c; while ((c = Serial.read()) < 0) vTaskDelay(1); cmd = (uint8_t)c; }
+
+  uint8_t lenBuf[2];
+  if (Serial.readBytes((char *)lenBuf, 2) != 2) { sendResponse(0xFF, nullptr, 0); return; }
+  uint16_t argLen = ((uint16_t)lenBuf[0] << 8) | lenBuf[1];
+  if (argLen > CMD_BUF_SIZE) argLen = CMD_BUF_SIZE;
+  Serial.readBytes((char *)s_cmdBuf, argLen);
+  s_cmdBuf[argLen] = 0;
+
+  switch (cmd)
+  {
+    case MC_CMD_LIST:  cmdListDir(argLen);  break;
+    case MC_CMD_READ:  cmdReadFile(argLen); break;
+    case MC_CMD_WRITE: cmdWriteFile(argLen); break;
+    case MC_CMD_DEL:   cmdDeleteFile(argLen); break;
+    default:           sendResponse(0xFF, nullptr, 0); break;
+  }
+}
+
 // ── Receive task (Core 0) ─────────────────────────────────────────────────────
 // Serial.begin() is called here so the UART ISR is allocated to Core 0.
 // videoTask on Core 1 permanently masks Core 1 interrupts via rsil — calling
@@ -61,39 +174,49 @@ void receiveTask(void *)
 {
   Serial.setRxBufferSize(8192);
   Serial.begin(921600);
-  Serial.setTimeout(1000);
+  Serial.setTimeout(2000);
 
-  static const uint8_t SYNC_MAGIC[4] = {0xAB, 0xCD, 0xEF, 0x01};
+  static const uint8_t SYNC_PREFIX[3] = {0xAB, 0xCD, 0xEF};
 
   while (true)
   {
-    // Scan byte-by-byte for the 4-byte sync header
+    // Match 3-byte sync prefix
     int matched = 0;
-    while (matched < 4)
+    while (matched < 3)
     {
       int c = Serial.read();
       if (c < 0) { vTaskDelay(1); continue; }
-      if ((uint8_t)c == SYNC_MAGIC[matched])
+      if ((uint8_t)c == SYNC_PREFIX[matched])
         matched++;
       else
-        matched = ((uint8_t)c == SYNC_MAGIC[0]) ? 1 : 0;
+        matched = ((uint8_t)c == SYNC_PREFIX[0]) ? 1 : 0;
     }
 
-    // Write into the buffer videoTask is NOT currently displaying
-    int write_buf = 1 - display_idx;
-    uint8_t *dst  = (uint8_t *)framebuf[write_buf];
+    // Read packet type byte
+    uint8_t pkt_type = 0;
+    { int c; while ((c = Serial.read()) < 0) vTaskDelay(1); pkt_type = (uint8_t)c; }
 
-    size_t got = 0;
-    while (got < FRAME_BYTES)
+    if (pkt_type == 0x01)
     {
-      size_t n = Serial.readBytes(dst + got, FRAME_BYTES - got);
-      if (n == 0) break;  // timeout — discard partial frame, re-sync
-      got += n;
+      // Frame packet — write into the idle buffer and flip
+      int write_buf = 1 - display_idx;
+      uint8_t *dst  = (uint8_t *)framebuf[write_buf];
+      size_t got = 0;
+      while (got < FRAME_BYTES)
+      {
+        size_t n = Serial.readBytes(dst + got, FRAME_BYTES - got);
+        if (n == 0) break;
+        got += n;
+      }
+      if (got == FRAME_BYTES)
+        display_idx = write_buf;
     }
-
-    // Only flip when the full frame arrived cleanly
-    if (got == FRAME_BYTES)
-      display_idx = write_buf;
+    else if (pkt_type == 0x02)
+    {
+      // Command packet — process and send response
+      handleCommand();
+    }
+    // Unknown type: ignore and re-sync
   }
 }
 
@@ -185,6 +308,10 @@ void setup()
   WRITE_PERI_REG(RTC_CNTL_WDTWPROTECT_REG, 0);
   disableCore0WDT();
 
+  // Mount SPIFFS here (before tasks start) so the 4 KB task stacks are not
+  // blown by the filesystem initialisation code.
+  SPIFFS.begin(true);   // true = format on first boot if partition is empty
+
   memset(framebuf, 0, sizeof(framebuf));
 
   pinMode(PIN_VIDEO, OUTPUT);
@@ -195,7 +322,7 @@ void setup()
   *GPIO_SET   = (1UL << PIN_VSYNC);
   *GPIO_CLEAR = (1UL << PIN_VIDEO);
 
-  xTaskCreatePinnedToCore(receiveTask, "recv",  4096, NULL,  5, NULL, 0);
+  xTaskCreatePinnedToCore(receiveTask, "recv",  8192, NULL,  5, NULL, 0);
   xTaskCreatePinnedToCore(videoTask,   "video", 4096, NULL, 24, NULL, 1);
 }
 
